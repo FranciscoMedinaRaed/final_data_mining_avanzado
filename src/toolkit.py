@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 from sklearn.base import is_classifier, is_regressor
 from sklearn.inspection import permutation_importance
-from sklearn.model_selection import KFold, StratifiedKFold, cross_validate
+from sklearn.model_selection import KFold, StratifiedKFold, cross_validate, learning_curve
 
 from time import perf_counter
 
@@ -50,6 +50,11 @@ def plot_learning_curves(
 
     Usa `sklearn.model_selection.learning_curve` para evaluar como evoluciona
     el desempeno a medida que crece el tamano del conjunto de entrenamiento.
+    Para cada tamano (8 tamanos, del 10% al 100% del train de cada fold) entrena
+    el modelo desde cero y mide el desempeno sobre los datos con los que entreno
+    (train) y sobre el fold de validacion. Sirve para diagnosticar:
+    - Subajuste: las dos curvas bajas y cerca una de la otra.
+    - Sobreajuste: train mucho mejor que validacion (brecha grande).
     Responsable: Integrante 2 (Ej. 1 y Ej. 10).
 
     Parametros
@@ -61,19 +66,90 @@ def plot_learning_curves(
     y : array-like o pandas.Series
         Variable objetivo (clasificacion o regresion).
     cv : int o CV splitter, opcional
-        Cantidad de folds o esquema de validacion cruzada (default: 5).
+        Cantidad de folds o esquema de validacion cruzada (default: 5). Si es un
+        entero se usa StratifiedKFold (clasificacion) o KFold (regresion), mezclados.
     scoring : str o callable, opcional
         Metrica de scikit-learn a graficar; si es None usa el score por defecto
-        del estimador.
+        del estimador (accuracy en clasificacion, R2 en regresion). Acepta los
+        alias "rmse", "mae", "mse" y "auc". Las metricas de error ("neg_...")
+        se grafican en positivo (mas bajo = mejor).
     random_state : int, opcional
         Semilla para reproducibilidad al particionar los datos (default: 42).
 
     Devuelve
     --------
     matplotlib.figure.Figure
-        Figura con las curvas de entrenamiento y validacion.
+        Figura con las curvas de entrenamiento y validacion. Las medias graficadas
+        se pueden recuperar de las lineas del eje:
+        `fig.axes[0].lines[0]` (train) y `fig.axes[0].lines[1]` (validacion),
+        con `.get_xdata()` (tamanos) y `.get_ydata()` (scores).
     """
-    raise NotImplementedError
+    # Igual que en evaluate_model: si cv es un entero, armamos los folds segun el tipo
+    # de modelo. En clasificacion estratificamos para que cada fold tenga la misma
+    # proporcion de clases; en regresion no hay clases, asi que KFold comun.
+    if isinstance(cv, int):
+        if is_classifier(model):
+            cv = StratifiedKFold(n_splits=cv, shuffle=True, random_state=random_state)
+        elif is_regressor(model):
+            cv = KFold(n_splits=cv, shuffle=True, random_state=random_state)
+        else:
+            raise ValueError(
+                "El modelo dado no es un clasificador ni un regresor de scikit-learn."
+            )
+
+    # Normalizamos los alias del proyecto (ej: "rmse" -> "neg_root_mean_squared_error")
+    if isinstance(scoring, str):
+        scoring = _SCORING_ALIASES.get(scoring, scoring)
+
+    # learning_curve devuelve matrices (n_tamanos x n_folds) con el score de cada
+    # entrenamiento. shuffle=True hace que los subconjuntos chicos se elijan al azar
+    # y no sean "las primeras n filas" (si los datos vienen ordenados, eso falla).
+    sizes, train_scores, val_scores = learning_curve(
+        model,
+        X,
+        y,
+        cv=cv,
+        train_sizes=np.linspace(0.1, 1.0, 8),
+        scoring=scoring,
+        shuffle=True,
+        random_state=random_state,
+        n_jobs=-1,
+    )
+
+    # Nombre de la metrica para el eje Y. scikit-learn devuelve los errores en negativo
+    # ("mas alto = mejor"), asi que les invertimos el signo para leerlos como error.
+    es_error = isinstance(scoring, str) and scoring.startswith("neg_")
+    if scoring is None:
+        etiqueta = "Accuracy" if is_classifier(model) else "R2"
+    elif es_error:
+        train_scores, val_scores = -train_scores, -val_scores
+        etiqueta = scoring[4:].replace("_", " ").capitalize()
+    else:
+        etiqueta = str(scoring).replace("_", " ").capitalize()
+
+    # Cada punto de la curva es el promedio de los folds; la banda es +/- 1 desvio
+    # entre folds (muestra que tan estable es el resultado).
+    train_mean, train_std = train_scores.mean(axis=1), train_scores.std(axis=1)
+    val_mean, val_std = val_scores.mean(axis=1), val_scores.std(axis=1)
+
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    ax.plot(sizes, train_mean, "o-", color="#1f77b4", label="Entrenamiento")
+    ax.fill_between(sizes, train_mean - train_std, train_mean + train_std,
+                    color="#1f77b4", alpha=0.15)
+    ax.plot(sizes, val_mean, "o-", color="#d62728", label="Validacion (CV)")
+    ax.fill_between(sizes, val_mean - val_std, val_mean + val_std,
+                    color="#d62728", alpha=0.15)
+
+    # Si el modelo es un Pipeline, el titulo usa el nombre del ultimo paso (el modelo).
+    nombre = type(model[-1] if hasattr(model, "steps") else model).__name__
+    ax.set_title(f"Curva de aprendizaje: {nombre}")
+    ax.set_xlabel("Cantidad de ejemplos de entrenamiento")
+    ax.set_ylabel(etiqueta)
+    ax.grid(alpha=0.3)
+    ax.legend(loc="upper right" if es_error else "lower right")
+    fig.tight_layout()
+
+    return fig
 
 
 def evaluate_model(
