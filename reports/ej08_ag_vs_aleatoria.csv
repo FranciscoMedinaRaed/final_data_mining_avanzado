@@ -1,0 +1,8 @@
+semilla,metodo,n_variables,evaluaciones,acc_cv,acc_test
+-,Todas las variables,30,1,0.9789,0.986
+42,AG,17,505,0.9859,0.986
+42,Azar,18,505,0.9859,0.979
+43,AG,19,515,0.9859,0.979
+43,Azar,18,515,0.9859,0.979
+44,AG,14,511,0.9836,0.979
+44,Azar,19,511,0.9859,0.979
