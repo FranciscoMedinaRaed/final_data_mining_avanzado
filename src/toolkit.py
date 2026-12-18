@@ -668,3 +668,308 @@ def explain_model(
 
     # Devuelve el grafico y la tabla ordenada.
     return fig, importances_df
+
+# =============================================================================
+# Extensión Ej. 10 (Adult Income): rama de Deep Learning
+# Dos clasificadores binarios en TensorFlow/Keras con la interfaz de scikit-learn
+# (fit / predict / predict_proba), para que entren en el mismo pipeline que el
+# resto de los modelos: evaluate_model(), explain_model(), clone(), Pipeline.
+# TensorFlow se importa solo cuando se entrena, así los demás notebooks no lo
+# necesitan cargado.
+# =============================================================================
+
+from sklearn.base import BaseEstimator, ClassifierMixin
+
+def _entrenar_keras_binario(modelo, entradas, y, *, learning_rate, weight_decay,
+                            batch_size, max_epochs, patience, validation_fraction,
+                            random_state, verbose):
+    """Compila y entrena un modelo Keras de salida sigmoide con AdamW y early stopping
+    sobre el AUC de una porción estratificada del entrenamiento. Comparte el
+    procedimiento de entrenamiento entre las dos clases de abajo, para que la
+    comparación entre ellas dependa solo de la arquitectura.
+
+    `entradas` es un array o una lista de arrays (una por input del modelo).
+    Devuelve el historial de entrenamiento (dict) y la cantidad de épocas usadas."""
+    from sklearn.model_selection import train_test_split
+    from tensorflow import keras
+
+    lista = entradas if isinstance(entradas, list) else [entradas]
+    idx = np.arange(len(y))
+    i_tr, i_val = train_test_split(idx, test_size=validation_fraction,
+                                   stratify=y, random_state=random_state)
+    tr = [a[i_tr] for a in lista]
+    val = [a[i_val] for a in lista]
+    if not isinstance(entradas, list):
+        tr, val = tr[0], val[0]
+
+    modelo.compile(
+        optimizer=keras.optimizers.AdamW(learning_rate=learning_rate, weight_decay=weight_decay),
+        loss="binary_crossentropy",
+        metrics=[keras.metrics.AUC(name="auc")],
+    )
+    parada = keras.callbacks.EarlyStopping(monitor="val_auc", mode="max", patience=patience,
+                                           restore_best_weights=True)
+    hist = modelo.fit(tr, y[i_tr], validation_data=(val, y[i_val]), epochs=max_epochs,
+                      batch_size=batch_size, callbacks=[parada], verbose=verbose)
+    return hist.history, len(hist.history["loss"])
+
+
+class MLPKerasClassifier(ClassifierMixin, BaseEstimator):
+    """MLP para clasificación binaria en Keras, con la interfaz de scikit-learn.
+
+    Recibe una matriz numérica ya preprocesada (va al final de un Pipeline, después de
+    `build_preprocessor`: imputación + escalado + one-hot). Se entrena exactamente igual
+    que `FTTransformerClassifier` (AdamW, mismo lote, mismo early stopping), para que la
+    comparación entre los dos dependa solo de la arquitectura.
+
+    Parámetros
+    ----------
+    hidden_layer_sizes : tuple[int]
+        Neuronas de cada capa oculta (ReLU).
+    dropout : float
+        Dropout después de cada capa oculta.
+    learning_rate, weight_decay : float
+        Parámetros de AdamW.
+    batch_size, max_epochs, patience : int
+        Tamaño de lote, épocas máximas y paciencia del early stopping (sobre el AUC).
+    validation_fraction : float
+        Porción estratificada del entrenamiento usada solo para el early stopping.
+    random_state : int
+        Semilla de la partición interna y de la inicialización de los pesos.
+    verbose : int
+        Nivel de mensajes de Keras (0 = silencio).
+    """
+
+    def __init__(self, hidden_layer_sizes=(256, 256), dropout=0.1, learning_rate=1e-3,
+                 weight_decay=1e-5, batch_size=512, max_epochs=100, patience=8,
+                 validation_fraction=0.1, random_state=DEFAULT_RANDOM_STATE, verbose=0):
+        self.hidden_layer_sizes = hidden_layer_sizes
+        self.dropout = dropout
+        self.learning_rate = learning_rate
+        self.weight_decay = weight_decay
+        self.batch_size = batch_size
+        self.max_epochs = max_epochs
+        self.patience = patience
+        self.validation_fraction = validation_fraction
+        self.random_state = random_state
+        self.verbose = verbose
+
+    @staticmethod
+    def _a_denso(X):
+        # El OneHotEncoder devuelve una matriz dispersa; Keras necesita un array denso
+        X = X.toarray() if hasattr(X, "toarray") else np.asarray(X)
+        return X.astype("float32")
+
+    def fit(self, X, y):
+        from tensorflow import keras
+        from tensorflow.keras import layers
+
+        keras.utils.set_random_seed(self.random_state)
+        X = self._a_denso(X)
+        y = np.asarray(y)
+        self.classes_ = np.unique(y)
+        y01 = (y == self.classes_[1]).astype("float32")
+
+        capas = [layers.Input((X.shape[1],))]
+        for h in self.hidden_layer_sizes:
+            capas += [layers.Dense(h, activation="relu"), layers.Dropout(self.dropout)]
+        capas.append(layers.Dense(1, activation="sigmoid"))
+        self.model_ = keras.Sequential(capas, name="MLP")
+
+        self.history_, self.n_epochs_ = _entrenar_keras_binario(
+            self.model_, X, y01, learning_rate=self.learning_rate,
+            weight_decay=self.weight_decay, batch_size=self.batch_size,
+            max_epochs=self.max_epochs, patience=self.patience,
+            validation_fraction=self.validation_fraction,
+            random_state=self.random_state, verbose=self.verbose)
+        self.n_params_ = self.model_.count_params()
+        return self
+
+    def predict_proba(self, X):
+        p = self.model_.predict(self._a_denso(X), batch_size=4096, verbose=0).ravel()
+        return np.column_stack([1 - p, p])
+
+    def predict(self, X):
+        return self.classes_[(self.predict_proba(X)[:, 1] >= 0.5).astype(int)]
+
+
+class FTTransformerClassifier(ClassifierMixin, BaseEstimator):
+    """FT-Transformer (Gorishniy et al., 2021) para clasificación binaria sobre datos
+    tabulares, en Keras y con la interfaz de scikit-learn.
+
+    A diferencia del MLP, no recibe una matriz one-hot sino el **DataFrame original**:
+    cada variable se convierte en un *token* (un vector de dimensión `d_token`) y los
+    bloques Transformer aplican atención entre variables.
+
+    - **Numéricas**: imputación con la mediana y estandarización (ajustadas en `fit`,
+      así no hay fuga entre folds); el token es `x * w_j + b_j`, con un `w_j` y `b_j`
+      propios de cada variable.
+    - **Categóricas**: cada categoría tiene un **embedding** aprendido. El faltante
+      tiene su propio token (índice 1) y las categorías que no aparecieron en el
+      entrenamiento comparten otro (índice 0), en lugar de imputarlas con la moda.
+    - Se agrega un token `[CLS]` al principio; después de los bloques, su vector
+      resume a todas las variables y de ahí sale la probabilidad.
+
+    Parámetros
+    ----------
+    d_token : int
+        Dimensión de cada token.
+    n_blocks, n_heads : int
+        Cantidad de bloques Transformer y de cabezas de atención.
+    attention_dropout, ffn_dropout : float
+        Dropout en la atención y en la red feed-forward (valores del paper).
+    ffn_factor : float
+        Tamaño de la capa oculta de la feed-forward relativo a `d_token` (ReGLU).
+    learning_rate, weight_decay, batch_size, max_epochs, patience,
+    validation_fraction, random_state, verbose :
+        Igual que en `MLPKerasClassifier` (mismo procedimiento de entrenamiento).
+
+    Atributos tras `fit`
+    --------------------
+    numeric_features_, categorical_features_ : list[str]
+    categories_ : dict[str, list]   categorías vistas por variable
+    n_params_ : int
+    """
+
+    def __init__(self, d_token=64, n_blocks=3, n_heads=8, attention_dropout=0.2,
+                 ffn_dropout=0.1, ffn_factor=4 / 3, learning_rate=3e-4, weight_decay=1e-5,
+                 batch_size=512, max_epochs=100, patience=8, validation_fraction=0.1,
+                 random_state=DEFAULT_RANDOM_STATE, verbose=0):
+        self.d_token = d_token
+        self.n_blocks = n_blocks
+        self.n_heads = n_heads
+        self.attention_dropout = attention_dropout
+        self.ffn_dropout = ffn_dropout
+        self.ffn_factor = ffn_factor
+        self.learning_rate = learning_rate
+        self.weight_decay = weight_decay
+        self.batch_size = batch_size
+        self.max_epochs = max_epochs
+        self.patience = patience
+        self.validation_fraction = validation_fraction
+        self.random_state = random_state
+        self.verbose = verbose
+
+    # ---------- preprocesamiento propio (se ajusta solo con el train) ----------
+    def _ajustar_preproceso(self, X):
+        self.numeric_features_ = X.select_dtypes(include="number").columns.tolist()
+        self.categorical_features_ = [c for c in X.columns if c not in self.numeric_features_]
+        num = X[self.numeric_features_].astype(float)
+        self.medianas_ = num.median()
+        num = num.fillna(self.medianas_)
+        self.medias_, self.desvios_ = num.mean(), num.std(ddof=0).replace(0, 1.0)
+        # 0 = categoría no vista en el train, 1 = faltante, 2.. = categorías vistas
+        self.categories_ = {c: sorted(X[c].dropna().astype(str).unique()) for c in self.categorical_features_}
+        self._mapas = {c: {v: i + 2 for i, v in enumerate(cats)} for c, cats in self.categories_.items()}
+
+    def _transformar(self, X):
+        if not isinstance(X, pd.DataFrame):
+            raise TypeError("FTTransformerClassifier recibe el DataFrame original (sin one-hot).")
+        num = X[self.numeric_features_].astype(float).fillna(self.medianas_)
+        num = ((num - self.medias_) / self.desvios_).to_numpy("float32")
+        cat = np.column_stack([
+            np.where(X[c].isna(), 1, X[c].astype(str).map(self._mapas[c]).fillna(0)).astype("int32")
+            for c in self.categorical_features_
+        ])
+        return [num, cat]
+
+    # ---------- arquitectura ----------
+    def _construir(self):
+        import tensorflow as tf
+        from tensorflow import keras
+        from tensorflow.keras import layers
+
+        d, n_num = self.d_token, len(self.numeric_features_)
+        cardinalidades = [len(self.categories_[c]) + 2 for c in self.categorical_features_]
+
+        class TokenizadorNumerico(layers.Layer):
+            def build(self, input_shape):
+                self.w = self.add_weight(shape=(n_num, d), initializer="glorot_uniform", name="w")
+                self.b = self.add_weight(shape=(n_num, d), initializer="zeros", name="b")
+            def call(self, x):
+                return x[..., None] * self.w + self.b          # (lote, n_num, d)
+
+        class TokenCLS(layers.Layer):
+            def build(self, input_shape):
+                self.cls = self.add_weight(shape=(1, 1, d), initializer="glorot_uniform", name="cls")
+            def call(self, x):
+                return tf.concat([tf.tile(self.cls, [tf.shape(x)[0], 1, 1]), x], axis=1)
+
+        x_num = layers.Input((n_num,), name="numericas")
+        x_cat = layers.Input((len(cardinalidades),), dtype="int32", name="categoricas")
+        # Un embedding por variable categórica (cada una con su propio vocabulario)
+        t_cat = [layers.Embedding(card, d, name=f"emb_{c}")(x_cat[:, j:j + 1])
+                 for j, (c, card) in enumerate(zip(self.categorical_features_, cardinalidades))]
+        tokens = layers.Concatenate(axis=1)([TokenizadorNumerico(name="tok_num")(x_num), *t_cat])
+        h = TokenCLS(name="cls")(tokens)
+
+        oculta = max(1, int(d * self.ffn_factor))
+        atenciones = []
+        for b in range(self.n_blocks):
+            # Atención multi-cabeza entre tokens (pre-normalización, conexión residual)
+            z = layers.LayerNormalization(name=f"ln_att_{b}")(h) if b > 0 else h
+            z, pesos = layers.MultiHeadAttention(self.n_heads, d // self.n_heads,
+                                                 dropout=self.attention_dropout,
+                                                 name=f"atencion_{b}")(z, z, return_attention_scores=True)
+            atenciones.append(pesos)
+            h = layers.Add()([h, z])
+            # Feed-forward ReGLU: relu(a) * b
+            z = layers.LayerNormalization(name=f"ln_ffn_{b}")(h)
+            z = layers.Dense(2 * oculta, name=f"ffn1_{b}")(z)
+            z = layers.Lambda(lambda t: tf.nn.relu(t[..., :oculta]) * t[..., oculta:])(z)
+            z = layers.Dropout(self.ffn_dropout)(z)
+            z = layers.Dense(d, name=f"ffn2_{b}")(z)
+            h = layers.Add()([h, z])
+
+        cls = layers.Lambda(lambda t: t[:, 0])(h)
+        cls = layers.ReLU()(layers.LayerNormalization(name="ln_final")(cls))
+        salida = layers.Dense(1, activation="sigmoid", name="salida")(cls)
+
+        self.model_ = keras.Model([x_num, x_cat], salida, name="FT_Transformer")
+        self._modelo_atencion = keras.Model([x_num, x_cat], atenciones)
+
+    # ---------- interfaz scikit-learn ----------
+    def fit(self, X, y):
+        from tensorflow import keras
+
+        keras.utils.set_random_seed(self.random_state)
+        y = np.asarray(y)
+        self.classes_ = np.unique(y)
+        y01 = (y == self.classes_[1]).astype("float32")
+        self._ajustar_preproceso(X)
+        self._construir()
+        self.history_, self.n_epochs_ = _entrenar_keras_binario(
+            self.model_, self._transformar(X), y01, learning_rate=self.learning_rate,
+            weight_decay=self.weight_decay, batch_size=self.batch_size,
+            max_epochs=self.max_epochs, patience=self.patience,
+            validation_fraction=self.validation_fraction,
+            random_state=self.random_state, verbose=self.verbose)
+        self.n_params_ = self.model_.count_params()
+        return self
+
+    def predict_proba(self, X):
+        p = self.model_.predict(self._transformar(X), batch_size=4096, verbose=0).ravel()
+        return np.column_stack([1 - p, p])
+
+    def predict(self, X):
+        return self.classes_[(self.predict_proba(X)[:, 1] >= 0.5).astype(int)]
+
+    # ---------- herramientas de interpretación ----------
+    def atencion_por_variable(self, X):
+        """Atención promedio que el token [CLS] le presta a cada variable, promediando
+        cabezas, bloques y filas de X (como en Gorishniy et al., 2021). Devuelve una Serie
+        ordenada de mayor a menor que suma 1 sin contar la atención del [CLS] a sí mismo."""
+        pesos = self._modelo_atencion.predict(self._transformar(X), batch_size=2048, verbose=0)
+        pesos = pesos if isinstance(pesos, list) else [pesos]
+        # cada elemento: (filas, cabezas, consultas, claves); la consulta 0 es el [CLS]
+        cls = np.mean([np.asarray(p)[:, :, 0, 1:].mean(axis=(0, 1)) for p in pesos], axis=0)
+        nombres = self.numeric_features_ + self.categorical_features_
+        s = pd.Series(cls / cls.sum(), index=nombres, name="atencion_cls")
+        return s.sort_values(ascending=False)
+
+    def embeddings_categoria(self, columna):
+        """Vectores aprendidos para cada categoría de `columna` (DataFrame categoría × d_token).
+        Incluye el token de faltante; no incluye el de categoría no vista."""
+        w = self.model_.get_layer(f"emb_{columna}").get_weights()[0]
+        indice = ["(faltante)"] + list(self.categories_[columna])
+        return pd.DataFrame(w[1:], index=indice)
