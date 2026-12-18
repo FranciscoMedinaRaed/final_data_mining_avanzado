@@ -1,0 +1,7 @@
+covariate,exp(coef),exp(coef) lower 95%,exp(coef) upper 95%,p
+contrato_mensual,7.0384,5.9527,8.322,0.0
+contrato_bianual,0.1458,0.1046,0.2032,0.0
+fibra,3.353,2.753,4.0839,0.0
+cheque_electronico,1.7292,1.5693,1.9053,0.0
+adulto_mayor,0.9228,0.8285,1.0277,0.1437
+cargo_mensual_10usd,0.8153,0.7876,0.8438,0.0

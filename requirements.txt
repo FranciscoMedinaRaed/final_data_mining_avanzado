@@ -5,3 +5,5 @@ matplotlib
 seaborn
 jupyter
 ucimlrepo
+deap==1.4
+lifelines==0.30.3
